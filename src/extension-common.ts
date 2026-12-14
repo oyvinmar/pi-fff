@@ -118,6 +118,8 @@ export function buildErrorDetails(error?: { message: string } | null) {
 
 export function buildGrepDetails(result?: GrepSearchResponse, disabledFeature?: FeatureKey, error?: { message: string } | null) {
 	return {
+		matchCount: result?.items.length,
+		fileCount: result ? new Set(result.items.map((item) => item.relativePath)).size : undefined,
 		truncation: result?.truncation,
 		matchLimitReached: result?.matchLimitReached,
 		linesTruncated: result?.linesTruncated ?? false,

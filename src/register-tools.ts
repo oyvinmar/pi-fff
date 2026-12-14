@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createGrepTool, createReadTool } from "@earendil-works/pi-coding-agent";
+import { createGrepTool, createReadTool, defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { FinderOperationError, RuntimeInitializationError } from "./errors.ts";
 import {
@@ -16,6 +16,8 @@ import {
 	type FeatureKey,
 } from "./extension-common.ts";
 import { FffRuntime } from "./fff.ts";
+import { renderGrepCall, renderGrepResult } from "./grep-render.ts";
+import { claimBuiltInToolDisplay, decorateToolForDisplay } from "./tool-display.ts";
 
 export type ToolRegistrationDeps = {
 	getRuntime(): FffRuntime | null;
@@ -48,7 +50,10 @@ export function registerTools(pi: ExtensionAPI, deps: ToolRegistrationDeps): voi
 	};
 
 	if (deps.registerBuiltInReadEnhancement) {
-		pi.registerTool({
+		// pi-tool-display would register its own read and conflict. Claim the tool and
+		// borrow pi-tool-display's read renderer instead.
+		claimBuiltInToolDisplay("read");
+		pi.registerTool(decorateToolForDisplay(defineTool({
 			name: "read",
 			label: "read",
 			description: `${readTemplate.description} Accepts approximate file paths and resolves them with fff before reading.`,
@@ -75,7 +80,7 @@ export function registerTools(pi: ExtensionAPI, deps: ToolRegistrationDeps): voi
 					},
 				});
 			},
-		});
+		}), { kind: "read" }));
 	}
 
 	const grepSchema = Type.Object({
@@ -93,6 +98,7 @@ export function registerTools(pi: ExtensionAPI, deps: ToolRegistrationDeps): voi
 	});
 
 	if (deps.registerBuiltInGrepEnhancement) {
+		claimBuiltInToolDisplay("grep");
 		pi.registerTool({
 			name: "grep",
 			label: "grep",
@@ -105,6 +111,8 @@ export function registerTools(pi: ExtensionAPI, deps: ToolRegistrationDeps): voi
 				"After one or two good greps, read the best matching file.",
 			],
 			parameters: grepSchema,
+			renderCall: (args, theme) => renderGrepCall(args, theme),
+			renderResult: (result, options, theme, context) => renderGrepResult(result, options, theme, context),
 			async execute(toolCallId, params, signal, onUpdate, ctx) {
 				const original = createGrepTool(ctx.cwd);
 				const runtime = deps.getRuntime();
