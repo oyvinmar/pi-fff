@@ -12,8 +12,10 @@ const TOOL_DISPLAY_EXTERNAL_OWNERS_KEY = Symbol.for("pi-tool-display.externalToo
 export const TOOL_DISPLAY_OWNER = "pi-fff";
 
 export type ToolDisplayAdapter = {
-	kind?: "read" | "edit" | "mcp" | "generic";
+	kind?: "read" | "edit" | "mcp" | "search" | "generic";
 	overrideExistingRenderers?: boolean;
+	searchUnit?: string;
+	searchUnitPlural?: string;
 };
 
 type ToolDisplayApi = {

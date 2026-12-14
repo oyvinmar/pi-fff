@@ -98,8 +98,10 @@ export function registerTools(pi: ExtensionAPI, deps: ToolRegistrationDeps): voi
 	});
 
 	if (deps.registerBuiltInGrepEnhancement) {
+		// With pi-tool-display, grep renders like its built-in grep. Without it, the
+		// renderer below is used.
 		claimBuiltInToolDisplay("grep");
-		pi.registerTool({
+		pi.registerTool(decorateToolForDisplay(defineTool({
 			name: "grep",
 			label: "grep",
 			description: `${grepTemplate.description} Uses fff for content search and can resolve approximate file or folder scopes.`,
@@ -158,7 +160,7 @@ export function registerTools(pi: ExtensionAPI, deps: ToolRegistrationDeps): voi
 					ok: async (value) => textResult(value.formatted, buildGrepDetails(value)),
 				});
 			},
-		});
+		}), { kind: "search", overrideExistingRenderers: true }));
 	}
 
 	pi.registerTool({

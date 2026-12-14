@@ -57,6 +57,12 @@ The extension can override pi’s built-in tools to make them FFF-aware. The `re
 - returns more agent-friendly results
 - falls back to pi’s built-in grep for compatibility edge cases
 
+#### With pi-tool-display
+
+[pi-tool-display](https://github.com/MasuRii/pi-tool-display) also overrides `read` and `grep`. List pi-fff before pi-tool-display in `packages` so pi-fff loads first: it then claims both tools, pi-tool-display skips its own versions, and pi-fff's tools use pi-tool-display's `read` and search renderers. If pi-tool-display loads first, pi reports a tool conflict. This needs a pi-tool-display version that supports `claimBuiltInToolDisplay`.
+
+Without pi-tool-display, `grep` shows a compact match and file count that expands to the full output.
+
 ### 3. Custom agent tools
 
 The extension also registers explicit tools for exploration and search:
