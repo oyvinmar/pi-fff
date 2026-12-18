@@ -18,6 +18,7 @@ import {
 import { formatPathResolutionError } from "./error-format.ts";
 import { buildGrepText, cropMatchLine, formatFindFilesText } from "./fff-format.ts";
 import { getProjectDatabasePaths, resolveProjectRoot } from "./runtime-paths.ts";
+import { caseInsensitiveNameGlob, fileNameQuery, mergeCandidates, NAME_GLOB_LIMIT, rankCandidates, RERANK_WINDOW } from "./file-rank.ts";
 import {
 	AUTO_EXPAND_AFTER_CONTEXT,
 	DEFAULT_FILE_CANDIDATE_LIMIT,
@@ -41,6 +42,7 @@ import {
 	type GrepSearchResult,
 	type GrepSearchResponse,
 	type HealthCheck,
+	type Location,
 	type MultiGrepRequest,
 	type PathResolution,
 	type RelatedFilesResponse,
@@ -98,6 +100,39 @@ function relativeFrom(basePath: string, targetPath: string): string {
 
 function normalizeCandidate(item: FileItem, score: Score | undefined): FffFileCandidate {
 	return { item, score };
+}
+
+type RankedFileSearch = {
+	candidates: FffFileCandidate[];
+	totalMatched: number;
+	totalFiles: number;
+	location?: Location;
+};
+
+/**
+ * fff fuzzy search over a wide window, plus exact-name files found via glob for
+ * bare file-name queries, re-ranked by `rankCandidates`. Glob failures are
+ * ignored so the fuzzy result is always usable on its own.
+ */
+function rankedFileSearch(finder: FileFinder, query: string, windowSize = RERANK_WINDOW): AppResult<RankedFileSearch, FinderOperationError> {
+	const search = safeFinderCall("fileSearch", () => finder.fileSearch(query, { pageSize: Math.max(windowSize, RERANK_WINDOW) }));
+	if (search.isErr()) return propagateError(search);
+	const fuzzy = search.value.items.map((item, index) => normalizeCandidate(item, search.value.scores[index]));
+	const nameQuery = fileNameQuery(query);
+	let candidates = fuzzy;
+	if (nameQuery) {
+		const globbed = safeFinderCall("glob", () => finder.glob(caseInsensitiveNameGlob(nameQuery), { pageSize: NAME_GLOB_LIMIT }));
+		if (globbed.isOk()) {
+			candidates = mergeCandidates(fuzzy, globbed.value.items.map((item, index) => normalizeCandidate(item, globbed.value.scores[index])));
+		}
+	}
+	const ranked = rankCandidates(candidates, query);
+	return Result.ok({
+		candidates: ranked,
+		totalMatched: Math.max(search.value.totalMatched, ranked.length),
+		totalFiles: search.value.totalFiles,
+		location: search.value.location,
+	});
 }
 
 function scoreTotal(score: Score | undefined): number {
@@ -334,9 +369,9 @@ export class FffRuntime {
 		if (finderResult.isErr()) return propagateError(finderResult);
 		const normalizedQuery = normalizePathQuery(query);
 		if (!normalizedQuery) return Result.ok([]);
-		const search = safeFinderCall("fileSearch", () => finderResult.value.fileSearch(normalizedQuery, { pageSize: Math.max(limit, DEFAULT_FILE_CANDIDATE_LIMIT) }));
+		const search = rankedFileSearch(finderResult.value, normalizedQuery, limit);
 		if (search.isErr()) return propagateError(search);
-		return Result.ok(search.value.items.slice(0, limit).map((item, index) => normalizeCandidate(item, search.value.scores[index])));
+		return Result.ok(search.value.candidates.slice(0, limit));
 	}
 
 	async findFiles(request: FindFilesRequest): Promise<FindFilesResult> {
@@ -359,17 +394,37 @@ export class FffRuntime {
 			searchQuery = payload.searchQuery ?? payload.query;
 		}
 
-		let search = safeFinderCall("fileSearch", () => finderResult.value.fileSearch(searchQuery, { pageIndex, pageSize }));
-		if (pageIndex === 0 && search.isOk() && search.value.items.length === 0) {
+		// Pages inside the re-rank window are served from the ranked window; pages
+		// beyond it fall back to fff's native paging (order there is fff's own).
+		const finder = finderResult.value;
+		const offset = pageIndex * pageSize;
+		const withinWindow = offset + pageSize <= RERANK_WINDOW;
+		const runSearch = (q: string): AppResult<RankedFileSearch, FinderOperationError> => {
+			if (withinWindow) {
+				const ranked = rankedFileSearch(finder, q);
+				return ranked.isOk() ? Result.ok({ ...ranked.value, candidates: ranked.value.candidates.slice(offset, offset + pageSize) }) : ranked;
+			}
+			const native = safeFinderCall("fileSearch", () => finder.fileSearch(q, { pageIndex, pageSize }));
+			if (native.isErr()) return propagateError(native);
+			return Result.ok({
+				candidates: native.value.items.map((item, index) => normalizeCandidate(item, native.value.scores[index])),
+				totalMatched: native.value.totalMatched,
+				totalFiles: native.value.totalFiles,
+				location: native.value.location,
+			});
+		};
+
+		let search = runSearch(searchQuery);
+		if (pageIndex === 0 && search.isOk() && search.value.candidates.length === 0) {
 			const shorterQuery = shortenWaterfallQuery(normalizedQuery);
 			if (shorterQuery) {
 				searchQuery = shorterQuery;
-				search = safeFinderCall("fileSearch", () => finderResult.value.fileSearch(searchQuery, { pageIndex, pageSize }));
+				search = runSearch(searchQuery);
 			}
 		}
 		if (search.isErr()) return propagateError(search);
 
-		const items = search.value.items.map((item, index) => normalizeCandidate(item, search.value.scores[index]));
+		const items = search.value.candidates;
 		const nextOffset = (pageIndex + 1) * pageSize;
 		const nextCursor = nextOffset < search.value.totalMatched
 			? encodeJsonCursor(FIND_FILES_CURSOR_PREFIX, {
@@ -419,9 +474,9 @@ export class FffRuntime {
 		const finderResult = await this.ensure();
 		if (finderResult.isErr()) return propagateError(finderResult);
 		const limit = Math.max(1, options?.limit ?? DEFAULT_FILE_CANDIDATE_LIMIT);
-		const search = safeFinderCall("fileSearch", () => finderResult.value.fileSearch(normalizedQuery, { pageSize: Math.max(limit, DEFAULT_FILE_CANDIDATE_LIMIT) }));
+		const search = rankedFileSearch(finderResult.value, normalizedQuery, limit);
 		if (search.isErr()) return propagateError(search);
-		const candidates = search.value.items.slice(0, limit).map((item, index) => normalizeCandidate(item, search.value.scores[index]));
+		const candidates = search.value.candidates.slice(0, limit);
 		const filtered = candidates.filter((candidate) => options?.allowDirectory !== false || !candidate.item.relativePath.endsWith("/"));
 
 		const direct = await this.resolveExistingPath(pathOnlyQuery, options?.allowDirectory ?? true);

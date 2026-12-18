@@ -33,11 +33,36 @@ function makeMatch(relativePath: string, lineNumber: number, text: string): Grep
 	};
 }
 
+function makeFile(relativePath: string) {
+	return { path: `/repo/${relativePath}`, relativePath, fileName: relativePath.split("/").pop() ?? relativePath, size: 1, modified: 0, accessFrecencyScore: 0, modificationFrecencyScore: 0, totalFrecencyScore: 0, gitStatus: "clean" };
+}
+
+function makeScore(total: number, overrides: Record<string, unknown> = {}) {
+	return { total, baseScore: total, filenameBonus: 0, specialFilenameBonus: 0, frecencyBoost: 0, distancePenalty: 0, currentFilePenalty: 0, comboMatchBoost: 0, exactMatch: false, matchType: "fuzzy", ...overrides };
+}
+
+const ABC_ITEMS = ["src/a.ts", "src/b.ts", "src/c.ts"].map(makeFile);
+
+/** Mimics fff paging over a fixed, score-ordered result list. */
+function pagedSearch(all: ReturnType<typeof makeFile>[], pageIndex: number, pageSize = 100): SearchResult {
+	const start = pageIndex * pageSize;
+	const items = all.slice(start, start + pageSize);
+	return {
+		items,
+		scores: items.map((_, index) => makeScore(100 - (start + index), { exactMatch: start + index === 0, matchType: start + index === 0 ? "exact" : "fuzzy" })),
+		totalMatched: all.length,
+		totalFiles: 10,
+	} as SearchResult;
+}
+
 function createMockFinder(overrides: Partial<FileFinder>): FileFinder {
 	return {
 		destroy() {},
 		fileSearch() {
 			throw new Error("fileSearch not implemented");
+		},
+		glob() {
+			return ok({ items: [], scores: [], totalMatched: 0, totalFiles: 0 });
 		},
 		grep() {
 			throw new Error("grep not implemented");
@@ -93,20 +118,7 @@ test("findFiles retries 3+ word empty queries with first two words and preserves
 				return ok({ items: [], scores: [], totalMatched: 0, totalFiles: 10 });
 			}
 			if (query === "alpha beta") {
-				const items = pageIndex === 0
-					? [
-						{ path: "/repo/src/a.ts", relativePath: "src/a.ts", fileName: "a.ts", size: 1, modified: 0, accessFrecencyScore: 0, modificationFrecencyScore: 0, totalFrecencyScore: 0, gitStatus: "clean" },
-						{ path: "/repo/src/b.ts", relativePath: "src/b.ts", fileName: "b.ts", size: 1, modified: 0, accessFrecencyScore: 0, modificationFrecencyScore: 0, totalFrecencyScore: 0, gitStatus: "clean" },
-					]
-					: [
-						{ path: "/repo/src/c.ts", relativePath: "src/c.ts", fileName: "c.ts", size: 1, modified: 0, accessFrecencyScore: 0, modificationFrecencyScore: 0, totalFrecencyScore: 0, gitStatus: "clean" },
-					];
-				return ok({
-					items,
-					scores: items.map((_, index) => ({ total: 100 - index, baseScore: 100, filenameBonus: 0, specialFilenameBonus: 0, frecencyBoost: 0, distancePenalty: 0, currentFilePenalty: 0, comboMatchBoost: 0, exactMatch: index === 0 && pageIndex === 0, matchType: index === 0 && pageIndex === 0 ? "exact" : "fuzzy" })),
-					totalMatched: 3,
-					totalFiles: 10,
-				});
+				return ok(pagedSearch(ABC_ITEMS, pageIndex, options?.pageSize));
 			}
 			throw new Error(`unexpected query: ${query}`);
 		},
@@ -125,7 +137,7 @@ test("findFiles retries 3+ word empty queries with first two words and preserves
 	if (second.isErr()) assert.fail(second.error.message);
 	assert.equal(second.value.items.length, 1);
 	assert.equal(second.value.nextCursor, undefined);
-	assert.deepEqual(calls.map((call) => `${call.query}@${call.pageIndex ?? 0}`), ["alpha beta gamma@0", "alpha beta@0", "alpha beta@1"]);
+	assert.deepEqual(calls.map((call) => `${call.query}@${call.pageIndex ?? 0}`), ["alpha beta gamma@0", "alpha beta@0", "alpha beta@0"]);
 });
 
 test("findFiles returns paginated cursor and continues on next page", async () => {
@@ -134,20 +146,7 @@ test("findFiles returns paginated cursor and continues on next page", async () =
 		fileSearch(query, options): Result<SearchResult> {
 			calls.push({ query, pageIndex: options?.pageIndex, pageSize: options?.pageSize });
 			const pageIndex = options?.pageIndex ?? 0;
-			const items = pageIndex === 0
-				? [
-					{ path: "/repo/src/a.ts", relativePath: "src/a.ts", fileName: "a.ts", size: 1, modified: 0, accessFrecencyScore: 0, modificationFrecencyScore: 0, totalFrecencyScore: 0, gitStatus: "clean" },
-					{ path: "/repo/src/b.ts", relativePath: "src/b.ts", fileName: "b.ts", size: 1, modified: 0, accessFrecencyScore: 0, modificationFrecencyScore: 0, totalFrecencyScore: 0, gitStatus: "clean" },
-				]
-				: [
-					{ path: "/repo/src/c.ts", relativePath: "src/c.ts", fileName: "c.ts", size: 1, modified: 0, accessFrecencyScore: 0, modificationFrecencyScore: 0, totalFrecencyScore: 0, gitStatus: "clean" },
-				];
-			return ok({
-				items,
-				scores: items.map((_, index) => ({ total: 100 - index, baseScore: 100, filenameBonus: 0, specialFilenameBonus: 0, frecencyBoost: 0, distancePenalty: 0, currentFilePenalty: 0, comboMatchBoost: 0, exactMatch: index === 0 && pageIndex === 0, matchType: index === 0 && pageIndex === 0 ? "exact" : "fuzzy" })),
-				totalMatched: 3,
-				totalFiles: 10,
-			});
+			return ok(pagedSearch(ABC_ITEMS, pageIndex, options?.pageSize));
 		},
 	});
 
@@ -164,8 +163,78 @@ test("findFiles returns paginated cursor and continues on next page", async () =
 	if (second.isErr()) assert.fail(second.error.message);
 	assert.equal(second.value.items.length, 1);
 	assert.equal(second.value.nextCursor, undefined);
-	assert.equal(calls.length, 2);
-	assert.deepEqual(calls.map((call) => call.pageIndex), [0, 1]);
+	assert.equal(second.value.items[0]?.item.relativePath, "src/c.ts");
+	// Both pages fall inside the re-rank window, so each re-reads the window from page 0.
+	assert.deepEqual(calls.map((call) => call.pageIndex ?? 0), [0, 0]);
+	assert.ok(calls.every((call) => (call.pageSize ?? 0) >= 500));
+});
+
+test("findFiles falls back to native paging beyond the re-rank window", async () => {
+	const calls: Array<{ pageIndex?: number; pageSize?: number }> = [];
+	const finder = createMockFinder({
+		fileSearch(_query, options): Result<SearchResult> {
+			calls.push({ pageIndex: options?.pageIndex, pageSize: options?.pageSize });
+			return ok(pagedSearch(ABC_ITEMS, options?.pageIndex ?? 0, options?.pageSize));
+		},
+	});
+	const runtime = new FffRuntime(process.cwd(), { finder });
+	const cursor = `find:${Buffer.from(JSON.stringify({ query: "src", pageIndex: 3, pageSize: 200 })).toString("base64url")}`;
+	const result = await runtime.findFiles({ query: "src", limit: 200, cursor });
+	assert.equal(result.isOk(), true);
+	assert.deepEqual(calls, [{ pageIndex: 3, pageSize: 200 }]);
+});
+
+test("searchFileCandidates ranks exact file names above higher-scored substring matches", async () => {
+	const globCalls: string[] = [];
+	const fuzzy = ["src/ardoqLink.ts", "src/CatalogLinkIcon.tsx", "packages/link/src/Link.test.tsx", "packages/link/src/Link.tsx"].map(makeFile);
+	const finder = createMockFinder({
+		fileSearch(): Result<SearchResult> {
+			return ok({ items: fuzzy, scores: [makeScore(84), makeScore(84), makeScore(80), makeScore(79)], totalMatched: 4, totalFiles: 10 } as SearchResult);
+		},
+		glob(pattern): Result<SearchResult> {
+			globCalls.push(pattern);
+			const items = ["packages/link/src/Link.tsx", "deep/far/away/link.ts"].map(makeFile);
+			return ok({ items, scores: items.map(() => makeScore(0, { matchType: "frecency" })), totalMatched: 2, totalFiles: 10 } as SearchResult);
+		},
+	});
+	const runtime = new FffRuntime(process.cwd(), { finder });
+	const result = await runtime.searchFileCandidates("Link", 20);
+	assert.equal(result.isOk(), true);
+	if (result.isErr()) assert.fail(result.error.message);
+	assert.deepEqual(result.value.map((candidate) => candidate.item.relativePath), [
+		"packages/link/src/Link.tsx",
+		"deep/far/away/link.ts",
+		"packages/link/src/Link.test.tsx",
+		"src/ardoqLink.ts",
+		"src/CatalogLinkIcon.tsx",
+	]);
+	assert.deepEqual(globCalls, ["**/[lL][iI][nN][kK]{,.*}"]);
+});
+
+test("searchFileCandidates keeps fff order for path queries and tolerates glob failure", async () => {
+	let globCalled = false;
+	const fuzzy = ["src/link/index.ts", "src/link/Link.tsx"].map(makeFile);
+	const finder = createMockFinder({
+		fileSearch(): Result<SearchResult> {
+			return ok({ items: fuzzy, scores: [makeScore(90), makeScore(80)], totalMatched: 2, totalFiles: 10 } as SearchResult);
+		},
+		glob(): Result<SearchResult> {
+			globCalled = true;
+			throw new Error("boom");
+		},
+	});
+	const runtime = new FffRuntime(process.cwd(), { finder });
+	const pathQuery = await runtime.searchFileCandidates("src/link", 20);
+	assert.equal(pathQuery.isOk(), true);
+	if (pathQuery.isErr()) assert.fail(pathQuery.error.message);
+	assert.deepEqual(pathQuery.value.map((candidate) => candidate.item.relativePath), ["src/link/index.ts", "src/link/Link.tsx"]);
+	assert.equal(globCalled, false);
+
+	const nameQuery = await runtime.searchFileCandidates("Link", 20);
+	assert.equal(nameQuery.isOk(), true);
+	if (nameQuery.isErr()) assert.fail(nameQuery.error.message);
+	assert.equal(globCalled, true);
+	assert.equal(nameQuery.value[0]?.item.relativePath, "src/link/Link.tsx");
 });
 
 test("findFiles handles non-ASCII file names", async () => {
